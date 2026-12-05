@@ -1,0 +1,9 @@
+# 这是可公开分发的工具目录。只跟踪明确列出的发布文件。
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/ai_route.py
+!/start.cmd
+!/运行.command
+!/使用说明.md
