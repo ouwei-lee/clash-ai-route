@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在本机 Clash Verge Rev / Mihomo 上读取已有订阅并按实测结果增强 AI 选路。仅用 Python 标准库。"""
+"""在本机 Clash Verge Rev / Mihomo 上读取已有订阅并按实测结果筛选 AI 节点。"""
 import argparse
 import base64
 import concurrent.futures
@@ -976,11 +976,21 @@ def setup(state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["setup", "run"], nargs="?", default="run")
+    parser.add_argument("action", choices=["strict", "setup", "run"], nargs="?", default="strict")
     parser.add_argument("--state", type=Path, default=STATE)
+    parser.add_argument("--choose", action="store_true", help="重新选择严格筛选的订阅")
+    parser.add_argument("--foreground", action="store_true", help="在当前终端运行严格筛选")
+    parser.add_argument("--stop", action="store_true", help="退出严格筛选并关闭登录启动")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state.expanduser().resolve()
+    if args.action == "strict":
+        from ai_strict import entrypoint
+
+        entrypoint(state / "strict", args.choose, args.foreground, args.stop)
+        return
+    if args.choose or args.foreground or args.stop:
+        parser.error("--choose、--foreground 和 --stop 适用于 strict 模式")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(state):
         if args.action == "setup":

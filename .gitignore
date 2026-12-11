@@ -7,3 +7,9 @@
 !/start.cmd
 !/运行.command
 !/使用说明.md
+!/ai_strict.py
+!/strict_startup.py
+!/test_ai_strict.py
+!/vendor/
+/vendor/*
+!/vendor/pyyaml-6.0.3.zip
