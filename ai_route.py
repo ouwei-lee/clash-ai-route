@@ -970,7 +970,7 @@ def setup(state):
     private_write(path, s)
     private_write(state / CONFIG, cfg)
     print("已生成配置：", state / CONFIG)
-    print("直接运行 python3 ai_route.py 即可自动热加载生效，无需手动导入。")
+    print("运行 python3 ai_route.py run 可使用旧版自动热加载。")
     print("如需在 Clash Verge 中持久化保留，也可手动导入并启用该文件。")
 
 
@@ -979,15 +979,15 @@ def main():
     parser.add_argument("action", choices=["strict", "setup", "run"], nargs="?", default="strict")
     parser.add_argument("--state", type=Path, default=STATE)
     parser.add_argument("--choose", action="store_true", help="重新选择严格筛选的订阅")
-    parser.add_argument("--foreground", action="store_true", help="在当前终端运行严格筛选")
-    parser.add_argument("--stop", action="store_true", help="退出严格筛选并关闭登录启动")
+    parser.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--stop", action="store_true", help="清理严格模式的旧版登录启动项")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state.expanduser().resolve()
     if args.action == "strict":
         from ai_strict import entrypoint
 
-        entrypoint(state / "strict", args.choose, args.foreground, args.stop)
+        entrypoint(state / "strict", choose=args.choose, stop_startup=args.stop)
         return
     if args.choose or args.foreground or args.stop:
         parser.error("--choose、--foreground 和 --stop 适用于 strict 模式")

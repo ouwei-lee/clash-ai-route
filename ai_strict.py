@@ -1,9 +1,6 @@
 """从本机 Clash 订阅筛选三项 AI 服务均通过的节点。"""
-import argparse
 import concurrent.futures
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hmac
 import json
 import os
 from pathlib import Path
@@ -14,7 +11,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 import ai_route as route
@@ -29,15 +25,14 @@ CHECK_URLS = (
     "https://api.openai.com/compliance/cookie_requirements",
     "https://claude.ai/cdn-cgi/trace",
 )
-REFRESH = 6 * 60 * 60
 CHECK_WORKERS = 4
 EXPORT_DIR = "可导入配置"
-EXPORT_WAIT = 5 * 60
 NODE_EXCLUSION = re.compile(route.EXCLUDE_FILTER)
 
 
 class SourceUpdated(RuntimeError):
-    pass
+    def __init__(self):
+        super().__init__("检测期间源订阅发生了变化，请等刷新完成后重试。")
 
 
 def encode(value):
@@ -106,16 +101,20 @@ def provider_name(settings):
     return "air-strict-verified-" + settings["id"]
 
 
-def build_profile(settings, port, token):
+def provider_path(settings):
+    return Path("proxy_provider") / f"{provider_name(settings)}-local.yaml"
+
+
+def build_profile(settings):
     # Reuse the legacy tool's established routing and DNS defaults.
     base = route.profile(settings, [{"type": "local", "file": "unused"}])
     verified = provider_name(settings)
     group_name = route.name(settings, "三项通过 · 手动选线")
     base["proxy-providers"] = {
         verified: {
-            "type": "http", "url": f"http://127.0.0.1:{port}/{token}/proxies",
-            "interval": 60, "proxy": "DIRECT",
-            "path": f"./proxy_provider/{verified}.yaml",
+            "type": "file",
+            "path": "./" + provider_path(settings).as_posix(),
+            "interval": 60,
         },
     }
     base["proxy-groups"] = [{
@@ -146,7 +145,7 @@ def export_profile(directory, settings, count):
     folder = directory / EXPORT_DIR
     folder.mkdir(exist_ok=True, mode=0o700)
     path = folder / profile_filename(settings, count)
-    profile = build_profile(settings, settings["port"], settings["token"])
+    profile = build_profile(settings)
     route.private_write(path, profile)
     return path
 
@@ -162,6 +161,7 @@ def read_result(directory):
 def publish_result(directory, settings, nodes, verified, checked_at):
     previous = read_result(directory)
     names = [node["name"] for node in nodes if node_id(node) in verified]
+    save_provider(settings, provider_payload(verified, nodes))
     path = export_profile(directory, settings, len(names))
     route.private_write(directory / "results.json", {
         "checked_at": checked_at, "checked": len(nodes), "keys": sorted(verified),
@@ -177,21 +177,6 @@ def publish_result(directory, settings, nodes, verified, checked_at):
             # Importing in Clash may keep the previous file briefly open on Windows.
             pass
     return path
-
-
-def completed_export(directory, settings):
-    result = read_result(directory)
-    checked_at = result.get("checked_at", 0)
-    inputs = [directory / "settings.json", *(Path(source["file"]) for source in settings["sources"])]
-    if time.time() - checked_at >= REFRESH or "names" not in result:
-        return None
-    if any(entry is not None and entry[2] / 1_000_000_000 > checked_at for entry in snapshot(inputs)):
-        return None
-    name = profile_filename(settings, len(result["names"]))
-    path = directory / EXPORT_DIR / name
-    if path.is_file():
-        return path
-    return export_profile(directory, settings, len(result["names"]))
 
 
 def interpret_checks(responses):
@@ -299,27 +284,21 @@ def probe_batch(engine, nodes):
                     core.wait()
 
 
-def provider_payload(verified, nodes, port):
+def provider_payload(verified, nodes):
     filtered = [node for node in nodes if node_id(node) in verified]
-    # This local endpoint does not implement CONNECT. An empty result cannot relay traffic.
-    return {"proxies": filtered or [{"name": "暂无三项通过节点", "type": "http",
-                                    "server": "127.0.0.1", "port": port}]}
+    # Mihomo rejects an empty provider update, so publish a native deny entry for zero.
+    return {"proxies": filtered or [{"name": "暂无三项通过节点", "type": "reject"}]}
 
 
-class ProviderHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if not hmac.compare_digest(self.path.encode(), self.server.protected_path):
-            self.send_error(404)
-            return
-        body = self.server.payload
-        self.send_response(200)
-        self.send_header("Content-Type", "application/yaml")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *_args):
-        pass
+def save_provider(settings, payload):
+    path = Path(settings["clash_dir"]) / provider_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        previous = read_yaml(path)
+    except (OSError, ValueError, yaml.YAMLError):
+        previous = None
+    if previous != payload:
+        route.private_write(path, payload)
 
 
 def snapshot(paths):
@@ -333,86 +312,32 @@ def snapshot(paths):
     return values
 
 
-def worker(directory):
-    with route.lock(directory):
-        watch(directory)
-
-
-def watch(directory):
-    settings_path = directory / "settings.json"
-    stop_path = directory / "stop"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    port = settings["port"]
-    checkpoint = directory / "results.json"
-    with ThreadingHTTPServer(("127.0.0.1", port), ProviderHandler) as server:
-        server.payload = encode(provider_payload(set(), [], port))
-        server.protected_path = f"/{settings['token']}/proxies".encode()
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        known = set()
-        expires_at = 0.0
+def run_once(directory, settings):
+    engine = Path(settings["engine"])
+    nodes, inputs = collect_nodes(settings["sources"], Path(settings["clash_dir"]))
+    paths, beginning = list(inputs), list(inputs.values())
+    if not nodes:
+        raise RuntimeError("所选订阅没有可读取的候选节点。请先在 Clash 中刷新原订阅。")
+    print(f"开始筛选 {len(nodes)} 个节点。", flush=True)
+    verified = set()
+    for start in range(0, len(nodes), CHECK_WORKERS):
+        batch = nodes[start:start + CHECK_WORKERS]
         try:
-            previous = json.loads(checkpoint.read_text(encoding="utf-8"))
-            expires_at = previous["checked_at"] + REFRESH
-            if time.time() < expires_at:
-                known = set(previous["keys"])
-        except (OSError, ValueError, KeyError):
-            pass
-        observed = None
-        last_scan = 0.0
-        last_error = None
-        while not stop_path.exists():
-            try:
-                fingerprint = snapshot(paths) if observed is not None else None
-                if fingerprint != observed or time.monotonic() - last_scan >= REFRESH or observed is None:
-                    before = snapshot([settings_path])[0]
-                    with settings_path.open(encoding="utf-8") as handle:
-                        settings = json.load(handle)
-                    engine = Path(settings["engine"])
-                    nodes, inputs = collect_nodes(settings["sources"], Path(settings["clash_dir"]))
-                    inputs[settings_path] = before
-                    paths, beginning = list(inputs), list(inputs.values())
-                    if snapshot(paths) != beginning:
-                        raise SourceUpdated()
-                    if time.time() >= expires_at:
-                        known.clear()
-                    server.payload = encode(provider_payload(known, nodes, port))
-                    new = set()
-                    for start in range(0, len(nodes), CHECK_WORKERS):
-                        batch = nodes[start:start + CHECK_WORKERS]
-                        try:
-                            outcomes = probe_batch(engine, batch)
-                        except RuntimeError:
-                            # One unsupported node must not invalidate the other nodes in its batch.
-                            outcomes = []
-                            for node in batch:
-                                try:
-                                    outcomes.extend(probe_batch(engine, [node]))
-                                except RuntimeError:
-                                    outcomes.append(False)
-                        new.update(node_id(node) for node, result in zip(batch, outcomes) if result)
-                        if stop_path.exists() or snapshot(paths) != beginning:
-                            break
-                    else:
-                        known = new
-                        server.payload = encode(provider_payload(new, nodes, port))
-                        checked_at = time.time()
-                        expires_at = checked_at + REFRESH
-                        exported = publish_result(directory, settings, nodes, new, checked_at)
-                        observed = beginning
-                        last_scan = time.monotonic()
-                        last_error = None
-                        print(f"完成筛选：{len(new)} / {len(nodes)} 个节点三项通过。", flush=True)
-                        print(f"首次导入文件：{exported}", flush=True)
-            except SourceUpdated:
-                observed = None
-            except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
-                if time.time() >= expires_at:
-                    server.payload = encode(provider_payload(set(), [], port))
-                if type(error) is not last_error:
-                    print(f"筛选暂缓（{type(error).__name__}）。", flush=True)
-                    last_error = type(error)
-                time.sleep(15)
-            time.sleep(4)
+            outcomes = probe_batch(engine, batch)
+        except RuntimeError:
+            # Test nodes separately if one unsupported entry prevents starting the batch.
+            outcomes = []
+            for node in batch:
+                try:
+                    outcomes.extend(probe_batch(engine, [node]))
+                except RuntimeError:
+                    outcomes.append(False)
+        verified.update(node_id(node) for node, result in zip(batch, outcomes) if result)
+        if snapshot(paths) != beginning:
+            raise SourceUpdated()
+    exported = publish_result(directory, settings, nodes, verified, time.time())
+    print(f"完成筛选：{len(verified)} / {len(nodes)} 个节点三项通过。", flush=True)
+    return exported
 
 
 def discover_sources():
@@ -467,68 +392,28 @@ def configure(directory, choose=False):
         raise RuntimeError("所选订阅没有可读取的候选节点。请先在 Clash 中刷新或加载源订阅。")
     settings = {
         "id": existing["id"] if existing else secrets.token_hex(7),
-        "token": existing["token"] if existing else secrets.token_urlsafe(32),
-        "port": existing["port"] if existing else route.alloc_ports(1)[0],
         "ports": [], "sources": sources, "clash_dir": str(clash_dir), "engine": str(find_executable()),
     }
     route.private_write(path, settings)
     return settings
 
 
-def stage_runtime(directory):
-    source_root = Path(__file__).resolve().parent
-    target_root = directory / "runtime"
-    for name in ("ai_strict.py", "ai_route.py", "vendor/pyyaml-6.0.3.zip"):
-        source = source_root / name
-        target = target_root / name
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        content = source.read_bytes()
-        if target.is_file() and target.read_bytes() == content:
-            continue
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
-            pending = Path(handle.name)
-            handle.write(content)
-        try:
-            pending.replace(target)
-        finally:
-            pending.unlink(missing_ok=True)
-    return target_root / "ai_strict.py"
-
-
-def entrypoint(directory, choose=False, foreground=False, stop_startup=False):
-    from strict_startup import install_startup, remove_startup
-
+def entrypoint(directory, choose=False, stop_startup=False):
     directory = directory.expanduser().resolve()
     if stop_startup:
-        settings = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
-        (directory / "stop").touch()
-        remove_startup(settings["id"])
-        print("已关闭登录启动。当前检测批次结束后会停止。请在 Clash 中切回原订阅。")
-        return
-    settings = configure(directory, choose=choose)
-    (directory / "stop").unlink(missing_ok=True)
-    if foreground:
-        print("正在筛选。完成后会显示带可用条数的 Clash 导入文件。", flush=True)
-        worker(directory)
-        return
-    install_startup(directory, Path(sys.executable), stage_runtime(directory), settings["id"])
-    print("已设置登录后启动。源订阅刷新会触发重筛。", flush=True)
-    exported = completed_export(directory, settings)
-    if exported is None:
-        print("等候筛选完成后生成带可用条数的配置……", flush=True)
-        deadline = time.monotonic() + EXPORT_WAIT
-        while exported is None and time.monotonic() < deadline:
-            time.sleep(2)
-            exported = completed_export(directory, settings)
-    if exported:
-        print(f"首次使用请在 Clash Verge 导入并选中：\n{exported}", flush=True)
-        print("在代理页手动选择一个三项通过的节点。没有可用节点时可切回原订阅。", flush=True)
-    else:
-        print(f"后台仍在检测。完成后会把文件生成到：\n{directory / EXPORT_DIR}", flush=True)
+        from strict_startup import remove_startup
 
+        settings_path = directory / "settings.json"
+        if settings_path.is_file():
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            (directory / "stop").touch()
+            remove_startup(settings["id"])
+        print("已清理这份配置的旧版登录启动项。")
+        return
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["serve"])
-    parser.add_argument("--instance-dir", type=Path, required=True)
-    worker(parser.parse_args().instance_dir)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with route.lock(directory):
+        settings = configure(directory, choose=choose)
+        exported = run_once(directory, settings)
+    print(f"首次使用请在 Clash Verge 导入：\n{exported}", flush=True)
+    print("已导入过这份配置时，Clash 会读取本次更新后的名单。", flush=True)
