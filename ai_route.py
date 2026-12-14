@@ -237,8 +237,15 @@ def read_verge_tun_enabled(verge_dir):
 
 
 def _is_self_generated(item, verge_dir):
+    uid = item.get("uid", "")
+    if uid.startswith("airoute_"):
+        return True
     title = item.get("name", "")
-    if title.startswith("AI分流") or "ai-route" in title.lower():
+    if (
+        title.startswith("AI分流")
+        or "ai-route" in title.lower()
+        or bool(re.search(r"AI（可用\s*\d+\s*条）", title))
+    ):
         return True
     file_name = item.get("file", "")
     if not file_name:
@@ -248,7 +255,11 @@ def _is_self_generated(item, verge_dir):
         return False
     try:
         head = fpath.read_text(encoding="utf-8", errors="replace")[:8192]
-        return "AI路由-" in head and ("probe-" in head or "air-" in head)
+        return (
+            ("AI路由-" in head and ("probe-" in head or "air-" in head))
+            or "air-sub-" in head
+            or "AI 自动兜底" in head
+        )
     except OSError:
         return False
 
@@ -294,6 +305,7 @@ def discover_verge_subscriptions():
                     continue
                 seen.add(url)
                 subs.append({
+                    "uid": uid,
                     "name": label,
                     "type": "remote",
                     "url": url,
@@ -309,6 +321,7 @@ def discover_verge_subscriptions():
                     continue
                 seen.add(key)
                 subs.append({
+                    "uid": uid,
                     "name": label,
                     "type": "local",
                     "file": key,
@@ -318,6 +331,263 @@ def discover_verge_subscriptions():
         if subs:
             return vdir, subs
     return None, []
+
+
+def _re2_escape(text):
+    return re.sub(r"([\\.^$*+?{}\[\]()|])", r"\\\1", text)
+
+
+def make_ai_card_uid(sub, index):
+    raw_uid = re.sub(r"[^A-Za-z0-9_-]", "_", sub.get("uid") or "")
+    return "airoute_" + (raw_uid or f"sub{index}")
+
+
+def build_sub_ai_profile(sub, us_nodes, ok_nodes, tun_enable=False):
+    """为单个订阅生成独立可用的 Clash Verge AI 分流配置。"""
+    sub_id = re.sub(r"[^A-Za-z0-9_-]", "_", sub.get("uid") or "1")
+    provider = {
+        "exclude-filter": EXCLUDE_FILTER,
+        "health-check": {
+            "enable": True,
+            "lazy": True,
+            "interval": 300,
+            "url": HEALTH_URL,
+        },
+    }
+    if sub.get("type") == "local":
+        provider["type"] = "file"
+        provider["path"] = sub["file"]
+    else:
+        provider["type"] = "http"
+        provider["url"] = sub["url"]
+        provider["interval"] = 86400
+        provider["path"] = f"./proxy_provider/air-sub-{sub_id}.yaml"
+
+    providers = {"air-sub-1": provider}
+    ai_proxies = []
+    groups = []
+
+    if us_nodes:
+        ai_proxies.append("AI 美国优选")
+        groups.append({
+            "name": "AI 美国优选",
+            "type": "url-test",
+            "use": ["air-sub-1"],
+            "filter": "^(?:" + "|".join(_re2_escape(n) for n in us_nodes) + ")$",
+            "url": HEALTH_URL,
+            "interval": 300,
+            "tolerance": 50,
+            "lazy": True,
+        })
+
+    if ok_nodes:
+        ai_proxies.append("AI 合格节点")
+        groups.append({
+            "name": "AI 合格节点",
+            "type": "url-test",
+            "use": ["air-sub-1"],
+            "filter": "^(?:" + "|".join(_re2_escape(n) for n in ok_nodes) + ")$",
+            "url": HEALTH_URL,
+            "interval": 300,
+            "tolerance": 50,
+            "lazy": True,
+        })
+
+    ai_proxies.append("AI 自动兜底")
+    groups = [
+        {
+            "name": "AI",
+            "type": "select",
+            "proxies": ai_proxies,
+            "use": ["air-sub-1"],
+        },
+        *groups,
+        {
+            "name": "AI 自动兜底",
+            "type": "url-test",
+            "use": ["air-sub-1"],
+            "url": HEALTH_URL,
+            "interval": 300,
+            "tolerance": 50,
+            "lazy": True,
+        },
+        {
+            "name": "海外自动",
+            "type": "url-test",
+            "use": ["air-sub-1"],
+            "url": HEALTH_URL,
+            "interval": 300,
+            "tolerance": 50,
+            "lazy": True,
+        },
+        {
+            "name": "海外",
+            "type": "select",
+            "proxies": ["海外自动"],
+            "use": ["air-sub-1"],
+        },
+    ]
+
+    rules = ["GEOSITE,private,DIRECT"]
+    for prefix in [
+        "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "169.254.0.0/16", "224.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+    ]:
+        rules.append(("IP-CIDR6," if ":" in prefix else "IP-CIDR,") + prefix + ",DIRECT,no-resolve")
+    for category in ("google", "google-cn", "youtube", "openai", "anthropic"):
+        rules.append("GEOSITE," + category + ",AI")
+    rules += [
+        GEO_RULE + ",AI",
+        "GEOSITE,cn,DIRECT",
+        "DOMAIN-SUFFIX,cn,DIRECT",
+        "GEOIP,CN,DIRECT",
+        "MATCH,海外",
+    ]
+
+    return {
+        "mode": "rule",
+        "geodata-mode": True,
+        "tun": {
+            "enable": tun_enable,
+            "stack": "mixed",
+            "auto-route": True,
+            "auto-detect-interface": True,
+            "dns-hijack": ["any:53", "tcp://any:53"],
+        },
+        "dns": {
+            "enable": True,
+            "use-hosts": True,
+            "use-system-hosts": True,
+            "enhanced-mode": "fake-ip",
+            "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "direct-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "fake-ip-filter": FAKE_IP_FILTER,
+            "nameserver": [
+                "223.5.5.5",
+                "119.29.29.29",
+                "https://dns.alidns.com/dns-query",
+                "https://doh.pub/dns-query",
+            ],
+        },
+        "proxy-providers": providers,
+        "proxy-groups": groups,
+        "rules": rules,
+    }
+
+
+def _block_uid(block_lines):
+    for line in block_lines:
+        s = line.strip()
+        if s.startswith("- uid:"):
+            return _unquote_yaml(s.split(":", 1)[1])
+        if s.startswith("uid:"):
+            return _unquote_yaml(s.split(":", 1)[1])
+    return ""
+
+
+def upsert_verge_profiles(profiles_path, cards):
+    """无损更新 Clash Verge 的 profiles.yaml，保留已有条目全部字段并按 uid 插入或更新。"""
+    raw_text = profiles_path.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines(keepends=True)
+
+    items_idx = None
+    for i, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        if len(line) == len(stripped) and (stripped.rstrip("\r\n") == "items:" or stripped.startswith("items: ")):
+            items_idx = i
+            break
+
+    if items_idx is None:
+        prefix = lines + (["\n"] if lines and not lines[-1].endswith(("\n", "\r")) else []) + ["items:\n"]
+        suffix = []
+        region = []
+    else:
+        prefix = lines[:items_idx]
+        items_line = lines[items_idx]
+        if items_line.strip() == "items: []":
+            prefix.append("items:\n")
+            end_idx = items_idx + 1
+            region = []
+        else:
+            prefix.append(items_line)
+            end_idx = len(lines)
+            for i in range(items_idx + 1, len(lines)):
+                raw = lines[i].rstrip("\r\n")
+                stripped = raw.lstrip(" ")
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if len(raw) == len(stripped) and not stripped.startswith("-"):
+                    end_idx = i
+                    break
+            region = lines[items_idx + 1 : end_idx]
+        suffix = lines[end_idx:]
+
+    list_indent = None
+    blocks = []
+    cur_block = []
+    leading = []
+    for line in region:
+        raw = line.rstrip("\r\n")
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+        is_item_start = False
+        if stripped == "-" or stripped.startswith("- "):
+            if list_indent is None or indent == list_indent:
+                list_indent = indent
+                is_item_start = True
+        if is_item_start:
+            if cur_block:
+                blocks.append(cur_block)
+            cur_block = leading + [line]
+            leading = []
+        elif cur_block:
+            cur_block.append(line)
+        else:
+            leading.append(line)
+    if cur_block:
+        blocks.append(cur_block)
+
+    if list_indent is None:
+        list_indent = 0
+    pad = " " * list_indent
+    fpad = " " * (list_indent + 2)
+
+    uid_to_idx = {}
+    for idx, blk in enumerate(blocks):
+        uid = _block_uid(blk)
+        if uid:
+            uid_to_idx[uid] = idx
+
+    for card in cards:
+        new_block = [
+            f"{pad}- uid: {card['uid']}\n",
+            f"{fpad}type: local\n",
+            f"{fpad}name: {json.dumps(card['name'], ensure_ascii=False)}\n",
+            f"{fpad}file: {card['file']}\n",
+            f"{fpad}updated: {card['updated']}\n",
+        ]
+        if card["uid"] in uid_to_idx:
+            blocks[uid_to_idx[card["uid"]]] = new_block
+        else:
+            if blocks and blocks[-1] and not blocks[-1][-1].endswith(("\n", "\r")):
+                blocks[-1][-1] += "\n"
+            uid_to_idx[card["uid"]] = len(blocks)
+            blocks.append(new_block)
+
+    new_lines = prefix + leading + [ln for blk in blocks for ln in blk] + suffix
+    new_text = "".join(new_lines)
+
+    try:
+        profiles_path.with_suffix(".yaml.bak").write_bytes(profiles_path.read_bytes())
+    except OSError:
+        pass
+
+    with tempfile.NamedTemporaryFile(dir=profiles_path.parent, delete=False) as f:
+        f.write(new_text.encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, profiles_path)
 
 
 def mask_url(url):
@@ -553,6 +823,9 @@ class Controller:
 
     def reload_config(self, cfg):
         self.request("/configs?force=true", {"payload": json.dumps(cfg, ensure_ascii=False)}, timeout=60)
+
+    def reload_path(self, path):
+        self.request("/configs?force=true", {"path": str(path)}, timeout=30)
 
     def group(self, group):
         return self.request("/proxies/" + quote(group, safe=""))
@@ -974,9 +1247,148 @@ def setup(state):
     print("如需在 Clash Verge 中持久化保留，也可手动导入并启用该文件。")
 
 
+def probe_subscriptions(s, api, live_cfg, subs, verge_dir):
+    """临时加载所有订阅到隔离探测端口，单轮并发实测所有节点并按原订阅归类。"""
+    s["ports"] = alloc_ports(WORKERS)
+    probe_cfg = merge_live_config(profile(s, subs, tun_enable=False), live_cfg, api)
+    print(f"正在通过 Clash 内核加载 {len(subs)} 个订阅进行节点探测...", flush=True)
+    api.reload_config(probe_cfg)
+
+    provider_keys = [f"air-{s['id']}-{i}" for i in range(1, len(subs) + 1)]
+    raw_nodes = {}
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if is_ai_config_loaded(s, api):
+            try:
+                sources = (api.request("/providers/proxies") or {}).get("providers") or {}
+                raw_nodes = {
+                    node["name"]: node
+                    for key in provider_keys
+                    for node in (sources.get(key) or {}).get("proxies", [])
+                }
+                if raw_nodes:
+                    break
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                pass
+        time.sleep(0.5)
+
+    if not is_ai_config_loaded(s, api):
+        raise RuntimeError("临时探测配置加载失败")
+
+    ai = name(s, "AI")
+    group = api.group(ai)
+    invalid = {
+        "direct", "reject", "rejectdrop", "pass", "compatible",
+        "dns", "selector", "urltest", "fallback", "loadbalance", "relay",
+    }
+    nodes = [
+        n for n in (group.get("all") or [])
+        if n not in ("REJECT", name(s, "AI自动"))
+        and n in raw_nodes
+        and raw_nodes[n].get("type", "").lower() not in invalid
+    ]
+
+    print(f"开始探测 {len(nodes)} 个节点...", flush=True)
+    per_sub_us = {i: [] for i in range(1, len(subs) + 1)}
+    per_sub_other = {i: [] for i in range(1, len(subs) + 1)}
+    workers = len(s["ports"])
+
+    def lane_work(lane, items):
+        for node in items:
+            sample, why = probe(s, api, lane, node)
+            yield node, sample, why
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            lanes = [lane_work(i, nodes[i::workers]) for i in range(workers)]
+            pending = {pool.submit(next, it, None): it for it in lanes}
+            while pending:
+                done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                for task in done:
+                    it = pending.pop(task)
+                    result = task.result()
+                    if result is None:
+                        continue
+                    node, sample, why = result
+                    print(" ", node, ("%s %d ms" % sample) if sample else why, flush=True)
+                    if sample:
+                        m = re.match(r"^S(\d+) \| (.*)$", node)
+                        if m:
+                            sub_idx = int(m.group(1))
+                            orig_name = m.group(2)
+                            cc, ms = sample
+                            bucket = per_sub_us if cc == "US" else per_sub_other
+                            if sub_idx in bucket:
+                                bucket[sub_idx].append((ms, orig_name))
+                    pending[pool.submit(next, it, None)] = it
+    finally:
+        for lane in range(workers):
+            try:
+                api.select(name(s, "探测" + str(lane)), "REJECT")
+            except (OSError, RuntimeError, http.client.HTTPException):
+                pass
+        if verge_dir:
+            runtime_yaml = verge_dir / "clash-verge.yaml"
+            if runtime_yaml.is_file():
+                try:
+                    api.reload_path(runtime_yaml.resolve())
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                    pass
+
+    results = []
+    for idx, sub in enumerate(subs, 1):
+        us_nodes = [n for _, n in sorted(per_sub_us[idx])]
+        other_nodes = [n for _, n in sorted(per_sub_other[idx])]
+        results.append((sub, us_nodes, us_nodes + other_nodes))
+    return results
+
+
+def generate_cards(state):
+    """一次性扫描 Clash Verge 订阅、实测可用 AI 节点并为每个订阅生成独立卡片。"""
+    vdir, subs = discover_verge_subscriptions()
+    if vdir is None or not subs:
+        raise RuntimeError("未检测到 Clash Verge 现成订阅。请先在 Clash Verge 中添加订阅，或设置 AI_ROUTE_VERGE_DIR。")
+
+    print(f"检测到 Clash Verge 中的 {len(subs)} 个订阅：")
+    for idx, sub in enumerate(subs, 1):
+        src = mask_url(sub["url"]) if sub["type"] == "remote" else "本地配置"
+        print(f"  [{idx}] {sub['name']} ({src})")
+
+    api, live_cfg = connect_kernel()
+    settings_path = state / "settings.json"
+    s = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else make_settings()
+
+    results = probe_subscriptions(s, api, live_cfg, subs, vdir)
+    private_write(settings_path, s)
+
+    tun_enable = read_verge_tun_enabled(vdir)
+    profiles_dir = vdir / "profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    now_ts = int(time.time())
+    cards = []
+
+    print("\n生成结果：")
+    for idx, (sub, us_nodes, ok_nodes) in enumerate(results, 1):
+        card_uid = make_ai_card_uid(sub, idx)
+        card_file = f"{card_uid}.yaml"
+        card_name = f"{sub['name']} AI（可用 {len(ok_nodes)} 条）"
+        card_cfg = build_sub_ai_profile(sub, us_nodes, ok_nodes, tun_enable=tun_enable)
+        private_write(profiles_dir / card_file, card_cfg)
+        cards.append({
+            "uid": card_uid,
+            "name": card_name,
+            "file": card_file,
+            "updated": now_ts,
+        })
+        print(f"  - {card_name}（其中美国 {len(us_nodes)} 条）")
+
+    upsert_verge_profiles(vdir / "profiles.yaml", cards)
+    print("\n已写入 Clash Verge 订阅列表。请重启 Clash Verge（macOS 按 Cmd+Q 退出再打开），即可在「订阅」页看到并切换使用。")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["strict", "setup", "run"], nargs="?", default="strict")
+    parser.add_argument("action", choices=["generate", "watch", "setup", "strict"], nargs="?", default="generate")
     parser.add_argument("--state", type=Path, default=STATE)
     parser.add_argument("--choose", action="store_true", help="重新选择严格筛选的订阅")
     parser.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
@@ -993,6 +1405,9 @@ def main():
         parser.error("--choose、--foreground 和 --stop 适用于 strict 模式")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(state):
+        if args.action == "generate":
+            generate_cards(state)
+            return
         if args.action == "setup":
             setup(state)
             return
